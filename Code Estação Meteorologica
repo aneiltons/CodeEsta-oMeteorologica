@@ -1,0 +1,137 @@
+#include <DHT22.h>
+#define pinDATA 13
+DHT22 dht22(pinDATA);
+
+#define SENSOR_PIN 26 // Pino do sensor de vento
+#include "esp_task_wdt.h"
+#include <heltec.h>
+
+String cripto = "cripto4";
+
+// Variáveis globais
+float somaTemp=0, TotalTemp=0;
+float somaUmi=0,  TotalUmi=0;
+float somaIrr=0,  TotalIrr=0;
+float somaVent=0, TotalVent=0;
+
+int entrada=36;
+int filtro=1000;
+long acum=0;
+float valorlido=0, tensao=0, irrad=0;
+float temp=0, umidade=0, windSpeed=0.0;
+
+String received_message="";
+
+// Configuração do anemômetro
+#define INTERVALO_MEDICAO_MS 1000
+volatile unsigned long contadorPulsos = 0;
+volatile unsigned long ultimaMedicaoTempo = 0;
+const float fatorCalibracaoHzParaMps = 44.5;
+
+void IRAM_ATTR contarPulsos() {
+  contadorPulsos++;
+}
+
+void setup() {
+  delay(1000); // evita lixo inicial na serial
+  Serial.begin(115200);
+  Serial.println("Estacao LoRa iniciada");
+
+  Heltec.begin(true, true, true);
+  LoRa.setFrequency(868E6);
+  LoRa.setSpreadingFactor(7);
+  LoRa.setSignalBandwidth(125E3);
+  LoRa.setCodingRate4(5);
+
+  pinMode(entrada, INPUT);
+  pinMode(SENSOR_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), contarPulsos, RISING);
+  ultimaMedicaoTempo = millis();
+}
+
+void chamada_envio() {
+  int packetSize = LoRa.parsePacket();
+  if (packetSize) {
+    String receivedText = "";
+    while (LoRa.available()) {
+      receivedText += (char)LoRa.read();
+    }
+
+    if (receivedText.startsWith("dadosest")) {
+      String messageToBase = cripto + "#" + irrad + temp + umidade + windSpeed + "#";
+      LoRa.beginPacket();
+      LoRa.print(messageToBase);
+      delay(3000);
+      LoRa.endPacket();
+      Serial.println("Pacote enviado para a base.");
+    }
+  }
+}
+
+void senstemp() {
+  temp = dht22.getTemperature();
+  umidade = dht22.getHumidity();
+}
+
+void sensorAne() {
+  if (millis() - ultimaMedicaoTempo >= INTERVALO_MEDICAO_MS) {
+    detachInterrupt(digitalPinToInterrupt(SENSOR_PIN));
+    float frequenciaHz = (float)contadorPulsos / ((float)INTERVALO_MEDICAO_MS / 1000.0);
+    float velocidadeMps = frequenciaHz / fatorCalibracaoHzParaMps;
+    if (velocidadeMps < 0.5) velocidadeMps = 0.0;
+    windSpeed = velocidadeMps;
+    contadorPulsos = 0;
+    ultimaMedicaoTempo = millis();
+    attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), contarPulsos, RISING);
+  }
+}
+
+void sensIrra() {
+  acum = 0;
+  for (int i = 0; i < filtro; i++) {
+    acum += analogRead(entrada);
+  }
+  valorlido = (acum / filtro);
+  tensao = ((3 * valorlido) / 4095) + 0.140;
+  irrad = ((tensao) * 646.7) - 4;
+  if (tensao <= 0.1402) irrad = 0;
+  if (tensao >= 3) irrad = 1700;
+}
+
+void sensoresVal() {
+  somaTemp = somaUmi = somaIrr = somaVent = 0;
+
+  for (int num = 1; num <= 10; num++) {
+    sensorAne(); delay(1000);
+    sensIrra();  delay(1000);
+    senstemp();
+
+    somaTemp += temp;
+    somaUmi  += umidade;
+    somaIrr  += irrad;
+    somaVent += windSpeed;
+
+    TotalTemp = somaTemp / num;
+    TotalUmi  = somaUmi  / num;
+    TotalIrr  = somaIrr  / num;
+    TotalVent = somaVent / num;
+
+    chamada_envio();
+    esp_task_wdt_reset();
+  }
+
+  // 🔹 Só imprime o resultado final das médias
+  Serial.print("Temp: ");   Serial.print(TotalTemp);
+  Serial.print(" | Umi: "); Serial.print(TotalUmi);
+  Serial.print(" | Irr: "); Serial.print(TotalIrr);
+  Serial.print(" | Vento: "); Serial.println(TotalVent);
+}
+
+void loop() {
+  sensoresVal();
+  delay(1000);
+
+  if (received_message=="REBOOT") {
+    ESP.restart();  
+  }
+}
